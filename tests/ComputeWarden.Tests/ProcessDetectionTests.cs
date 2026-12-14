@@ -199,4 +199,72 @@ public class ProcessDetectionTests
 
         Assert.Empty(provider.GetBlockers().Blockers);
     }
+
+    private sealed class PathLister : IProcessLister
+    {
+        public Dictionary<int, (string Name, string? Path)> Processes { get; } = new();
+        public int PathReads { get; private set; }
+
+        public IReadOnlyList<RunningProcess> List()
+            => Processes.Select(p => new RunningProcess(p.Key, p.Value.Name)).ToList();
+
+        public string? GetPath(int pid)
+        {
+            PathReads++;
+            return Processes.TryGetValue(pid, out var p) ? p.Path : null;
+        }
+    }
+
+    [Fact]
+    public void A_folder_rule_counts_the_exe_only_under_that_folder()
+    {
+        var lister = new PathLister();
+        var provider = new ProcessBlockerProvider(lister,
+            new[] { new ProcessRule { Name = "MAME", Executable = "mame.exe", Folder = @"D:\Mame" } },
+            new ProcessDetectionOptions { AvailableAfterMs = 0 }, new FakeClock());
+
+        lister.Processes[1] = ("mame", @"C:\Playground\PatternFinder\mame\mame.exe");
+        lister.Processes[2] = ("mame", @"D:\Mame2\mame.exe");      // a sibling folder, not under D:\Mame
+        lister.Processes[3] = ("mame", null);                      // path unreadable: not counted
+        lister.Processes[4] = ("notepad", @"D:\Mame\notepad.exe"); // wrong exe: path never read
+        provider.Refresh();
+        Assert.Empty(provider.GetBlockers().Blockers);
+        Assert.Equal(3, lister.PathReads);
+
+        lister.Processes[5] = ("mame", @"d:\mame\mame.exe");       // case doesn't matter
+        lister.Processes[6] = ("mame", @"D:\Mame\old\mame.exe");   // below the folder counts too
+        provider.Refresh();
+        var blocker = Assert.Single(provider.GetBlockers().Blockers);
+        Assert.Equal("5,6", blocker.Metadata!["pids"]);
+        Assert.Contains("MAME", blocker.Description);
+    }
+
+    [Fact]
+    public void Rules_for_one_exe_in_different_folders_are_separate_blockers()
+    {
+        var lister = new PathLister();
+        var provider = new ProcessBlockerProvider(lister,
+            new[]
+            {
+                new ProcessRule { Name = "Arcade", Executable = "mame.exe", Folder = @"D:\Mame" },
+                new ProcessRule { Name = "Any MAME", Executable = "mame.exe" },
+            },
+            new ProcessDetectionOptions { AvailableAfterMs = 0 }, new FakeClock());
+
+        lister.Processes[1] = ("mame", @"C:\Elsewhere\mame.exe");
+        provider.Refresh();
+        Assert.StartsWith("Any MAME", Assert.Single(provider.GetBlockers().Blockers).Description);
+
+        lister.Processes[2] = ("mame", @"D:\Mame\mame.exe");
+        provider.Refresh();
+        Assert.Equal(2, provider.GetBlockers().Blockers.Count);
+    }
+
+    [Fact]
+    public void The_system_lister_reads_its_own_exe_path()
+    {
+        var lister = new ComputeWarden.Daemon.SystemProcessLister();
+        Assert.Equal(Environment.ProcessPath, ((IProcessLister)lister).GetPath(Environment.ProcessId), StringComparer.OrdinalIgnoreCase);
+        Assert.Null(((IProcessLister)lister).GetPath(-1));
+    }
 }

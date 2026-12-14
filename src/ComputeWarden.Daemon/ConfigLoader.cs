@@ -75,6 +75,7 @@ public static class ConfigLoader
                 Executable = r.Executable!,
                 Enabled = r.Enabled ?? true,
                 Description = r.Description,
+                Folder = string.IsNullOrWhiteSpace(r.Folder) ? null : r.Folder.Trim(),
                 Resources = ParseResources(r),
             })
             .ToList();
@@ -193,6 +194,7 @@ public static class ConfigLoader
         public string? Executable { get; set; }
         public bool? Enabled { get; set; }
         public string? Description { get; set; }
+        public string? Folder { get; set; }
         public List<string>? Resources { get; set; }
     }
 

@@ -12,4 +12,10 @@ public readonly record struct RunningProcess(int Pid, string Name);
 public interface IProcessLister
 {
     IReadOnlyList<RunningProcess> List();
+
+    /// <summary>
+    /// The full path of a process's executable, or null if it can't be read (gone, access
+    /// denied). Asked only for processes a folder-limited rule might match.
+    /// </summary>
+    string? GetPath(int pid) => null;
 }

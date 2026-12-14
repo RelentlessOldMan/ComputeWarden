@@ -153,4 +153,22 @@ public class ConfigLoaderTests
             File.Delete(path);
         }
     }
+
+    [Fact]
+    public void A_process_rule_can_name_a_folder()
+    {
+        const string yaml = """
+            process_rules:
+              - name: MAME
+                executable: mame.exe
+                folder: D:\Mame
+              - name: Game
+                executable: Game.exe
+            """;
+
+        var rules = ConfigLoader.Parse(yaml).ProcessRules;
+
+        Assert.Equal(@"D:\Mame", rules[0].Folder);
+        Assert.Null(rules[1].Folder);
+    }
 }

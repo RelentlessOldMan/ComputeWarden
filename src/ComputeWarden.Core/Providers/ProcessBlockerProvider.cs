@@ -18,7 +18,7 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
     private readonly IProcessLister _lister;
     private readonly IClock _clock;
     private ProcessDetectionOptions _options;
-    private Dictionary<string, RuleEntry> _rulesByExe;
+    private Dictionary<string, List<RuleEntry>> _rulesByExe;
 
     private readonly object _gate = new();
     private readonly Dictionary<string, MatchState> _state = new(StringComparer.OrdinalIgnoreCase);
@@ -54,8 +54,9 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
             _options = options;
 
             List<string>? stale = null;
+            var keys = map.Values.SelectMany(l => l).Select(r => r.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var key in _state.Keys)
-                if (!map.ContainsKey(key))
+                if (!keys.Contains(key))
                     (stale ??= new()).Add(key);
             if (stale is not null)
                 foreach (var key in stale)
@@ -63,15 +64,20 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
         }
     }
 
-    private static Dictionary<string, RuleEntry> BuildRuleMap(IEnumerable<ProcessRule> rules)
+    /// <summary>Rules by normalized executable name; several may share an exe if their folders differ.</summary>
+    private static Dictionary<string, List<RuleEntry>> BuildRuleMap(IEnumerable<ProcessRule> rules)
     {
-        var map = new Dictionary<string, RuleEntry>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, List<RuleEntry>>(StringComparer.OrdinalIgnoreCase);
         foreach (var rule in rules)
         {
             if (!rule.Enabled) continue;
-            var key = Normalize(rule.Executable);
-            if (key.Length == 0) continue;
-            map[key] = new RuleEntry(rule.Name, rule.Executable, rule.Resources);
+            var exe = Normalize(rule.Executable);
+            if (exe.Length == 0) continue;
+            var folder = NormalizeFolder(rule.Folder);
+            var entry = new RuleEntry(folder is null ? exe : $"{exe}|{folder}", rule.Name, rule.Executable, folder, rule.Resources);
+            if (!map.TryGetValue(exe, out var list)) map[exe] = list = new List<RuleEntry>();
+            list.RemoveAll(r => string.Equals(r.Key, entry.Key, StringComparison.OrdinalIgnoreCase)); // a repeated rule: last wins
+            list.Add(entry);
         }
         return map;
     }
@@ -110,18 +116,24 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
         // can't tear a single poll.
         var ruleMap = _rulesByExe;
 
-        // Group matched processes by normalized executable name.
-        var matched = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+        // Group matched processes by rule. A folder-limited rule needs the exe's path, read only
+        // for processes whose name already matches.
+        var matched = new Dictionary<string, (RuleEntry Rule, List<int> Pids)>(StringComparer.OrdinalIgnoreCase);
         foreach (var proc in running)
         {
-            var key = Normalize(proc.Name);
-            if (!ruleMap.ContainsKey(key)) continue;
-            if (!matched.TryGetValue(key, out var pids))
+            if (!ruleMap.TryGetValue(Normalize(proc.Name), out var candidates)) continue;
+            string? path = null;
+            var pathRead = false;
+            foreach (var rule in candidates)
             {
-                pids = new List<int>();
-                matched[key] = pids;
+                if (rule.Folder is not null)
+                {
+                    if (!pathRead) { path = SafeGetPath(proc.Pid); pathRead = true; }
+                    if (path is null || !path.StartsWith(rule.Folder, StringComparison.OrdinalIgnoreCase)) continue;
+                }
+                if (!matched.TryGetValue(rule.Key, out var m)) matched[rule.Key] = m = (rule, new List<int>());
+                m.Pids.Add(proc.Pid);
             }
-            pids.Add(proc.Pid);
         }
 
         lock (_gate)
@@ -130,18 +142,18 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
             var opts = _options;
 
             // Refresh / create state for currently-present matches.
-            foreach (var (key, pids) in matched)
+            foreach (var (key, (rule, pids)) in matched)
             {
                 if (_state.TryGetValue(key, out var state))
                 {
                     state.LastSeen = now;
                     state.Pids = pids;
                     // Pick up a hot-reloaded resource change for an already-running process.
-                    if (ruleMap.TryGetValue(key, out var current)) state.Resources = current.Resources;
+                    state.Resources = rule.Resources;
                 }
-                else if (ruleMap.TryGetValue(key, out var rule))
+                else
                 {
-                    _state[key] = new MatchState(rule.RuleName, rule.Executable, now, now, pids) { Resources = rule.Resources };
+                    _state[key] = new MatchState(key, rule.RuleName, rule.Executable, now, now, pids) { Resources = rule.Resources };
                 }
             }
 
@@ -170,7 +182,7 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
     }
 
     private Blocker BuildBlocker(MatchState state, bool present) => new(
-        Id: $"process:{state.Executable}",
+        Id: $"process:{state.Key}",
         Type: BlockerType.Process,
         Source: Name,
         Description: $"{state.RuleName} ({state.Executable}) is running",
@@ -187,6 +199,20 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
 
     private static readonly char[] PathSeparators = { '\\', '/' };
 
+    private string? SafeGetPath(int pid)
+    {
+        try { return _lister.GetPath(pid); }
+        catch { return null; }
+    }
+
+    /// <summary>A rule's folder as a full path ending in a separator, so D:\Mame doesn't match D:\Mame2.</summary>
+    private static string? NormalizeFolder(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return null;
+        var full = Path.GetFullPath(folder.Trim());
+        return full.EndsWith(Path.DirectorySeparatorChar) ? full : full + Path.DirectorySeparatorChar;
+    }
+
     private static string Normalize(string? executable)
     {
         // Process names carry no directory, so a rule written as a full path would otherwise
@@ -199,12 +225,14 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
         return value;
     }
 
-    private readonly record struct RuleEntry(string RuleName, string Executable, ResourceSet Resources);
+    /// <summary>Key: the exe name, plus "|folder" for a folder-limited rule.</summary>
+    private readonly record struct RuleEntry(string Key, string RuleName, string Executable, string? Folder, ResourceSet Resources);
 
     private sealed class MatchState
     {
-        public MatchState(string ruleName, string executable, DateTimeOffset firstSeen, DateTimeOffset lastSeen, IReadOnlyList<int> pids)
+        public MatchState(string key, string ruleName, string executable, DateTimeOffset firstSeen, DateTimeOffset lastSeen, IReadOnlyList<int> pids)
         {
+            Key = key;
             RuleName = ruleName;
             Executable = executable;
             FirstSeen = firstSeen;
@@ -212,6 +240,7 @@ public sealed class ProcessBlockerProvider : IBlockerProvider
             Pids = pids;
         }
 
+        public string Key { get; }
         public string RuleName { get; }
         public string Executable { get; }
         public DateTimeOffset FirstSeen { get; }

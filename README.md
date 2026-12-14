@@ -189,10 +189,15 @@ process_rules:
     executable: Overwatch.exe
   - name: Video editor
     executable: Resolve.exe
+  - name: MAME
+    executable: mame.exe
+    folder: D:\Mame
 ```
 
 A rule can also set `enabled: false` to switch it off, and a `description` as a note to
-yourself.
+yourself. With `folder`, the program counts only when it runs from that folder or below it.
+Use it when an agent runs its own copy of the same program somewhere else, such as an emulator
+it drives for testing.
 
 **Edits apply live.** The daemon watches the file, so changes to `process_rules`, the
 debounce settings, and `sharing` take effect within a few seconds. A broken edit is logged

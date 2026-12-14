@@ -32,6 +32,11 @@ process_rules:
     enabled: true
   # - name: Video editor
   #   executable: Resolve.exe
+  # Add folder: to count the exe only when it runs from that folder or below, e.g. your
+  # emulator but not an agent's copy of the same exe somewhere else:
+  # - name: MAME
+  #   executable: mame.exe
+  #   folder: D:\Mame
 
 # How agent work yields while you game. All advisory: agents apply it themselves.
 sharing:
